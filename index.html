@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Wimo</title>
+<!--
+  Wimo の音を、かなに戻して表示するページ(2026-12-02)。客席のスマホで開く。
+  Wimo(npm run stage:link)は、セリフの読みをローマ字にして ggwave の音で鳴らす。このページはマイクでその音を聞き、
+  ggwave で文字の並びに戻し、kana.js の表でかなに直して、話した子の印と一緒に出す。
+  マイクは https か localhost のページでしか使えない。手元で開くときは npm run stage:reader のあと http://localhost:8765/
+-->
+<style>
+  @font-face { font-family: "Toy"; src: url("kana.woff2") format("woff2"); font-weight: 400 900; font-display: swap; }
+  :root {
+    color-scheme: light dark;
+    --ink: #1f1d1a; --surface: #fbfaf7; /* light-dark() を知らない古いブラウザむけ */
+    --ink: light-dark(#1f1d1a, #f2efe9);
+    --surface: light-dark(#fbfaf7, #24221f);
+    --font: "Toy", "Hiragino Maru Gothic ProN", "M PLUS Rounded 1c", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: grid; grid-template-rows: 1fr auto; overflow: hidden;
+    background: var(--surface); color: var(--ink); font: 700 1rem/1.4 var(--font);
+    padding: env(safe-area-inset-top) max(20px, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(20px, env(safe-area-inset-left));
+    -webkit-text-size-adjust: 100%;
+  }
+
+  /* セリフ。新しい行が下に大きく出て、古い行は小さく薄くなって上へ流れる */
+  #lines { display: flex; flex-direction: column; justify-content: flex-end; gap: 1.1rem; min-height: 0; margin: 0; padding: 0 0 1.5rem; list-style: none; overflow: hidden; }
+  #lines li { flex: none; opacity: .4; transition: opacity .35s ease-out, translate .35s cubic-bezier(.2, .9, .3, 1.2); }
+  #lines li:last-child { opacity: 1; }
+  @starting-style { #lines li { opacity: 0; translate: 0 1.2rem; } }
+  #lines p { margin: .15rem 0 0; font-size: 1.15rem; line-height: 1.45; line-break: strict; word-break: keep-all; overflow-wrap: anywhere; transition: font-size .3s ease-out; }
+  #lines li:last-child p { font-size: clamp(2rem, 9.5vw, 4.25rem); line-height: 1.3; }
+  .who { display: flex; align-items: center; gap: .4rem; font-size: .8rem; letter-spacing: .04em; }
+  #lines li:last-child .who { font-size: 1rem; }
+  .who svg { width: 1.7em; height: 1.7em; fill: none; stroke: var(--ink); stroke-width: 2; stroke-linecap: round; }
+  .who svg .f { fill: var(--ink); stroke: none; }
+  /* 聞き取れなかった音は、文字を出さずに点だけ置く */
+  .miss i { display: inline-block; width: .5rem; height: .5rem; margin-right: .35rem; border-radius: 50%; background: var(--ink); opacity: .5; }
+
+  /* 下の丸。はじめはマイクのボタンで、押すと小さくなり、聞こえている音の大きさでふくらむ */
+  #foot { display: grid; place-items: center; height: 4.5rem; }
+  #mic {
+    display: grid; place-items: center; width: 4.5rem; height: 4.5rem; padding: 0; border: 0; border-radius: 50%;
+    background: var(--ink); color: var(--surface); cursor: pointer; font: inherit;
+    transition: width .3s cubic-bezier(.2, .9, .3, 1.3), height .3s cubic-bezier(.2, .9, .3, 1.3), translate .45s cubic-bezier(.2, .9, .3, 1.1);
+    scale: calc(1 + var(--level, 0));
+  }
+  #mic svg { width: 2rem; height: 2rem; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; transition: opacity .15s; }
+  #mic:active { scale: .92; }
+  #mic:focus-visible { outline: 3px solid var(--ink); outline-offset: 4px; }
+  body:not(.on) #mic { translate: 0 calc(-50dvh + 4.5rem); width: 6.5rem; height: 6.5rem; }
+  body:not(.on) #mic svg { width: 2.8rem; height: 2.8rem; }
+  body.on #mic { width: 1rem; height: 1rem; pointer-events: none; }
+  body.on #mic svg { opacity: 0; }
+  body.got #mic { animation: got .4s ease-out; }
+  @keyframes got { 35% { scale: 2.6; } }
+  #err { position: fixed; inset: auto 0 calc(50dvh - 7rem) 0; margin: 0; text-align: center; font-size: 1rem; }
+  #err:empty { display: none; }
+  @media (prefers-reduced-motion: reduce) { #lines li, #lines p, #mic { transition: none; } body.got #mic { animation: none; } }
+</style>
+
+<ol id="lines" aria-live="polite"></ol>
+<div id="foot"><button id="mic" type="button" aria-label="マイクをオン"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></button></div>
+<p id="err" role="alert"></p>
+
+<script src="ggwave.js"></script>
+<script src="kana.js"></script>
+<script>
+'use strict';
+// 話す子の印。形はアプリの一覧のアイコンと同じ(にげる・ついてくる・ふえる・ふたご)。ふたごは、話しているほうの丸だけを塗る
+const NAME = { hyoko: 'ヒョコ', pitto: 'ピット', chigi: 'チギ', nupi: 'ヌピ', nupa: 'ヌパ' };
+const pair = (a, b) => `<circle cx="5.5" cy="12" r="3.2" ${a ? 'class="f"' : ''}/><circle cx="18.5" cy="12" r="3.2" ${b ? 'class="f"' : ''}/><path d="M9 12h6"/>`;
+const ICON = {
+  hyoko: '<circle cx="16" cy="12" r="4" class="f"/><path d="M3 9h5M2 12h6M3 15h5"/>',
+  pitto: '<circle cx="12" cy="12" r="3" class="f"/><circle cx="12" cy="12" r="8"/>',
+  chigi: '<path d="M9.5 5a7 7 0 0 0 0 14z" class="f"/><path d="M14.5 5a7 7 0 0 1 0 14z" class="f"/>',
+};
+const iconOf = who => who.includes('nupi') || who.includes('nupa') ? pair(who.includes('nupi'), who.includes('nupa')) : ICON[who[0]] || '';
+
+const $lines = document.getElementById('lines'), $mic = document.getElementById('mic'), $err = document.getElementById('err');
+const KEEP = 14; // 画面に残す行の数
+
+// 聞き取った文字の並び(ggwave が返した物)を、1行にして出す
+function hear(wire) {
+  const m = Kana.unpack(wire), li = document.createElement('li');
+  if (m) {
+    const who = document.createElement('div'), p = document.createElement('p');
+    who.className = 'who';
+    who.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${iconOf(m.who)}</svg>`;
+    who.append(m.who.map(n => NAME[n]).join(' '));
+    // 行は「、。！？」の後ろで折る(かなの途中では、入りきらないときだけ折る)
+    m.text.split(/(?<=[、。！？…])(?![、。！？…])/).forEach((t, i) => { if (i) p.append(document.createElement('wbr')); p.append(t); });
+    li.append(who, p);
+  } else {
+    if ($lines.lastElementChild?.classList.contains('miss')) return; // 聞き取れない音が続いても、点は1つだけ
+    li.className = 'miss'; li.innerHTML = '<i></i><i></i><i></i>'; li.setAttribute('aria-label', '聞き取れなかった音');
+  }
+  $lines.append(li);
+  while ($lines.children.length > KEEP) $lines.firstElementChild.remove();
+  document.body.classList.remove('got'); void $mic.offsetWidth; document.body.classList.add('got');
+}
+
+// マイクの音を 1024 サンプルずつにまとめて渡す(ggwave は、これより細かく渡すと1つも戻せない)
+const WORKLET = `registerProcessor('tap', class extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Float32Array(1024); this.n = 0; }
+  process(inputs) {
+    const x = inputs[0][0];
+    if (x) for (let i = 0; i < x.length; i++) { this.buf[this.n++] = x[i]; if (this.n === 1024) { this.port.postMessage(this.buf.slice()); this.n = 0; } }
+    return true;
+  }
+});`;
+
+let ctx = null, stream = null, lock = null, starting = false;
+// 聞くのをやめて、マイクのボタンに戻す(失敗したとき・ほかのアプリから戻ったらマイクが切れていたとき)
+function stop() {
+  stream?.getTracks().forEach(t => t.stop());
+  ctx?.close().catch(() => {});
+  ctx = stream = null;
+  document.body.classList.remove('on');
+  $mic.style.removeProperty('--level');
+  $mic.setAttribute('aria-label', 'マイクをオン');
+}
+async function start() {
+  if (starting || ctx) return;
+  starting = true;
+  $err.textContent = '';
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('no mic');
+    // 音の入り口は、押した直後に作る(iPhone は、押してから時間がたつと音を動かせない)
+    const c = ctx = new AudioContext();
+    c.resume().catch(() => {});
+    // 声の通話むけの加工(エコー消し・雑音消し・音量の自動調整)は、データの音をこわすので切る
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
+    const gg = await ggwave_factory();
+    gg.disableLog();
+    const p = gg.getDefaultParameters();
+    p.sampleRateInp = c.sampleRate; p.sampleRateOut = c.sampleRate; // マイクを開くと変わる端末があるので、開いたあとで読む
+    const inst = gg.init(p), utf8 = new TextDecoder();
+    let level = 0;
+    const feed = f => {
+      if (ctx !== c) return;
+      let sum = 0;
+      for (let i = 0; i < f.length; i++) sum += f[i] * f[i];
+      level += (Math.min(1, Math.sqrt(sum / f.length) * 14) - level) * 0.35;
+      $mic.style.setProperty('--level', level.toFixed(3));
+      const r = gg.decode(inst, new Int8Array(f.buffer, f.byteOffset, f.byteLength));
+      if (r && r.length) hear(utf8.decode(r));
+    };
+    const src = c.createMediaStreamSource(stream), mute = c.createGain();
+    mute.gain.value = 0; mute.connect(c.destination); // 音は出さないが、つないでおかないと止まるブラウザがある
+    if (c.audioWorklet) {
+      await c.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })));
+      const node = new AudioWorkletNode(c, 'tap', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1 });
+      node.port.onmessage = e => feed(e.data);
+      src.connect(node).connect(mute);
+    } else {
+      const node = c.createScriptProcessor(1024, 1, 1);
+      node.onaudioprocess = e => feed(e.inputBuffer.getChannelData(0).slice());
+      src.connect(node).connect(mute);
+    }
+    if (c.state !== 'running') await Promise.race([c.resume(), new Promise((_, no) => setTimeout(() => no(new Error('audio stuck')), 3000))]);
+    stream.getAudioTracks()[0].onended = () => { if (ctx === c) stop(); }; // マイクが切れたら、ボタンに戻して押し直せるようにする
+    document.body.classList.add('on');
+    $mic.setAttribute('aria-label', '聞いています');
+    awake();
+  } catch (e) {
+    console.error(e);
+    stop();
+    $err.textContent = e.name === 'NotAllowedError' || e.name === 'SecurityError' ? 'マイクを許可してください' : 'もういちど押してください';
+  }
+  starting = false;
+}
+// 見ているあいだは画面を消さない。ほかのアプリから戻ったら、聞くのを再開する
+async function awake() { try { lock = await navigator.wakeLock?.request('screen'); } catch (e) {} }
+document.addEventListener('visibilitychange', () => {
+  if (!ctx || starting || document.visibilityState !== 'visible') return;
+  const c = ctx;
+  awake();
+  c.resume().catch(() => {});
+  setTimeout(() => { if (ctx === c && c.state !== 'running') stop(); }, 1500); // 戻っても音が動かなければ、ボタンに戻す
+});
+$mic.addEventListener('click', start);
+window.reader = { hear }; // 確かめ用(コンソールから reader.hear('...') で1行出せる)
+</script>
+</html>
